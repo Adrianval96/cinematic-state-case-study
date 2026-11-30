@@ -12,7 +12,7 @@ I designed and built [cinematicstatephotography.com](https://cinematicstatephoto
 
 The application repository is private, so the code is quoted here. The excerpts are from November 2026 and trimmed for length.
 
-This page covers the four parts of the build that took the most thought.
+This page covers the three parts of the build that took the most thought.
 
 ## 1. Prices in five currencies
 
@@ -68,30 +68,7 @@ if (dropped.length > 0) {
 
 An earlier design returned a list of the dropped items and showed a separate screen for them. I removed it, because the case is rare and the cart already handles it.
 
-## 3. Stripe's embedded checkout on a dark site
-
-Stripe Embedded Checkout is white by default, and CSS cannot reach inside its iframe. The only way to theme it from code is `branding_settings`, a set of hex values passed when the session is created. The site uses a warm ink background, `#0b0a09`, with bone text, `#ece5d8`, and the checkout page background and Pay button take those two values. The form panel stays white, because `branding_settings` cannot colour it. Matching it fully would mean replacing the embed with a custom form styled through Stripe's Appearance API, and I have not built that.
-
-The second problem was when to create the session. The page first created a Stripe session on load, so every visit left an unused session and a pending order row. Now a "Ship to" country selector comes before the embed, because the session includes one calculated shipping rate and needs the destination first. The session is created only when the buyer clicks "Proceed to payment", and the country is locked so that it cannot differ from the one the rate was calculated for:
-
-```ts
-shipping_address_collection: {
-  allowed_countries: [country],
-},
-shipping_options: [
-  {
-    shipping_rate_data: {
-      type: 'fixed_amount',
-      fixed_amount: { amount: quote.shipping, currency },
-      display_name: SHIPPING_DISPLAY_NAME,
-    },
-  },
-],
-```
-
-A visit to the checkout page now creates nothing. Proceeding creates one session and one pending order.
-
-## 4. Fulfilment driven by webhooks
+## 3. Fulfilment driven by webhooks
 
 The redirect to the success page does not prove that a payment happened, so that page sends no email and changes no data. Payment is confirmed by Stripe's signed `checkout.session.completed` webhook. The handler verifies the signature, finds the order by its unique, indexed `stripeSessionId`, and checks that it is still `pending`, so a webhook delivered twice does nothing the second time.
 
