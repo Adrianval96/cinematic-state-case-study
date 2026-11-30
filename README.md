@@ -1,8 +1,8 @@
 # Building a production print shop, solo
 
-**Next.js, Payload CMS, Stripe, and a webhook-driven fulfilment pipeline.**
+Next.js, Payload CMS, Stripe, and fulfilment driven by webhooks.
 
-I designed, built, and operate [cinematicstatephotography.com](https://cinematicstatephotography.com) — a photography portfolio with a print shop behind it. An order flows from Stripe checkout to a print-on-demand order at Printful, with confirmation and shipping emails on the way.
+I designed and built [cinematicstatephotography.com](https://cinematicstatephotography.com), a photography portfolio with a print shop behind it, and I run it on my own. An order goes from Stripe checkout to a print-on-demand order at Printful, and the buyer gets a confirmation email and a shipping email along the way.
 
 | | |
 |---|---|
@@ -10,15 +10,15 @@ I designed, built, and operate [cinematicstatephotography.com](https://cinematic
 | **Process** | 384 integration tests · about 300 merged pull requests · staging and production pipelines · feature-flagged rollouts |
 | **Status** | The site is live. The shop is built and sits behind a feature flag until the print collection is ready. |
 
-The application repository is private, so this write-up carries the code. The excerpts below are taken from it as of November 2026, trimmed for length.
+The application repository is private, so the code is quoted here. The excerpts are from November 2026 and trimmed for length.
 
-Four problems turned out to be more interesting than "I made a website with a shop."
+This page covers the three parts of the build that took the most thought.
 
-## 1. Multi-currency pricing without lying to anyone
+## 1. Prices in five currencies
 
-Prints are priced in AUD, but buyers are in Europe, the UK, Canada and the US. The naive options are bad: hardcode per-currency prices (stale the day you set them) or show only AUD (conversion anxiety kills checkout).
+Prints are priced in AUD, and buyers are in Europe, the UK, Canada and the US. I ruled out two simple options. A hardcoded price per currency goes out of date as exchange rates move. Showing only AUD leaves the buyer to work out the conversion.
 
-The model I landed on: **AUD is the single source of truth**. Every other price is derived from FX rates cached for 24 hours. If the rate service fails, fallback rates take over and a staleness flag travels with the order, into Stripe's session metadata and onto the order record, for forensics.
+So AUD is the only stored price. Every other price is calculated from exchange rates that are cached for 24 hours. If the rate service fails, a set of fallback rates is used and the order is flagged as priced on stale rates. The flag is saved in Stripe's session metadata and on the order record, so I can find those orders later.
 
 ```ts
 async function fetchRates(): Promise<CurrencyRateResult> {
@@ -41,7 +41,7 @@ export const getCurrencyRate = unstable_cache(fetchRates, ['currency-rate'], {
 })
 ```
 
-Converted prices snap to retail-shaped endings — €48.37 becomes €48.99, never €48.00:
+Converted prices are rounded to end in .99, so €48.37 becomes €48.99:
 
 ```ts
 export function snapToValidPrice(rawPrice: number): number {
@@ -49,15 +49,15 @@ export function snapToValidPrice(rawPrice: number): number {
 }
 ```
 
-Geo-IP picks the default currency server-side; a switcher stores the buyer's explicit choice in the browser. Shipping went through the same inversion: zones used to carry fixed per-currency rates, which created a second conversion model, so I dropped the currency column by migration and made shipping AUD-base too. One conversion path for everything on the page.
+The buyer's default currency is chosen on the server from their IP address, and a switcher saves their own choice in the browser. Shipping used to work differently: each zone had a fixed rate per currency, which meant two ways of converting money on one page. I removed the currency column with a migration and made shipping AUD-based as well, so everything on the page is converted the same way.
 
-The honest trade-off, made deliberately: non-AUD prices move with the FX rate. The alternative is a fixed price list per currency, which is five lists to maintain for a small catalog.
+The cost of this design is that non-AUD prices change when the exchange rate does. The alternative is a fixed price list per currency, which means five lists to maintain for a small catalog. I chose the moving prices.
 
-## 2. The cart that can't be tampered with
+## 2. A cart that holds no prices
 
-The cart stores **identifiers only** — variant ID, product slug, quantity and a timestamp. No prices. Display prices are resolved server-side through a single endpoint, and at checkout the server re-resolves the entire cart from the CMS and builds the Stripe line items itself. A buyer can edit localStorage all day; the price authority never leaves the server.
+The cart stores a variant ID, a product slug, a quantity and a timestamp for each line, and nothing else. Prices shown in the cart come from one server endpoint. At checkout the server looks up the whole cart in the CMS again and builds the Stripe line items itself. A buyer who edits localStorage changes nothing, because the browser never supplies a price.
 
-The subtle case: a product archived between "add to cart" and "pay." The cart marks that line "No longer available"; the checkout route catches the race with a generic `409` and sends the buyer back to the cart, which already owns that UX:
+One case needed care: a product archived after it was added to the cart and before payment. The cart marks that line "No longer available". If the buyer reaches checkout anyway, the checkout route returns a `409` and sends them back to the cart, which already shows the message:
 
 ```ts
 const { resolved, dropped } = await resolveCartItems(items)
@@ -66,34 +66,11 @@ if (dropped.length > 0) {
 }
 ```
 
-An earlier design had a per-item dropped-list contract and a dedicated interstitial; I cut it as scope creep. The rare race didn't deserve its own UI surface.
+An earlier design returned a list of the dropped items and showed a separate screen for them. I removed it, because the case is rare and the cart already handles it.
 
-## 3. Embedded checkout on a dark-theme site
+## 3. Fulfilment driven by webhooks
 
-Stripe Embedded Checkout renders white by default, and CSS can't reach inside the iframe. The only code-level theming path is per-session `branding_settings` — literal hex values at session creation. The site is warm ink `#0b0a09` with bone `#ece5d8` text, and the checkout page background and Pay button take those two values. The form panel itself stays white: `branding_settings` cannot colour it. Matching it fully means replacing the embed with a custom form styled through Stripe's Appearance API, which is not built yet.
-
-More interesting: **when** the session gets created. The page originally minted a Stripe session on load — every visit created an orphan session and a pending order row. Now a country gate ("Ship to" selector) stands before the embed, because the session bakes in a single computed shipping rate and needs the destination *first*. The session is created only on the explicit "Proceed to payment" click, with the country locked so the buyer can't desync from the computed rate inside the iframe:
-
-```ts
-shipping_address_collection: {
-  allowed_countries: [country],
-},
-shipping_options: [
-  {
-    shipping_rate_data: {
-      type: 'fixed_amount',
-      fixed_amount: { amount: quote.shipping, currency },
-      display_name: SHIPPING_DISPLAY_NAME,
-    },
-  },
-],
-```
-
-Visiting checkout costs nothing; proceeding mints exactly one session and one pending order.
-
-## 4. Fulfilment as a webhook state machine
-
-A client-side redirect is not proof of payment. The success page sends no email and mutates nothing. The authority is Stripe's signed `checkout.session.completed` webhook: verify the signature, find the order by its unique, indexed `stripeSessionId`, and check it's still `pending` so redeliveries are no-ops.
+The redirect to the success page does not prove that a payment happened, so that page sends no email and changes no data. Payment is confirmed by Stripe's signed `checkout.session.completed` webhook. The handler verifies the signature, finds the order by its unique, indexed `stripeSessionId`, and checks that it is still `pending`, so a webhook delivered twice does nothing the second time.
 
 ```ts
 async function handleCheckoutCompleted(session: Stripe.Checkout.Session): Promise<void> {
@@ -110,12 +87,14 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session): Promis
 }
 ```
 
-The amounts were computed on the server when the session was created and stored on the pending order then; the webhook flips it to `paid` and takes the payment reference, email and shipping address from Stripe's event, never from the browser.
+The amounts were calculated on the server when the session was created and saved on the pending order at that point. The webhook marks the order `paid` and takes the payment reference, email and shipping address from Stripe's event, and none of it from the browser.
 
-Then fulfilment: create the Printful order; on success → `fulfilled`, on failure → `paid_unfulfilled` plus an ops alert. A Printful failure is caught and recorded, so a print-provider outage does not make Stripe retry forever. Printful orders are created as **drafts and confirmed by hand** for now: drafts are free and cancellable, and automatic confirmation waits for a hardening pass. Downstream, Printful's own signature-checked webhooks close the loop: `package_shipped` → tracking email to the buyer; `order_failed` → action-required alert, because an optimistic `fulfilled` that silently never ships is the lie this design exists to prevent.
+Fulfilment comes next. The handler creates the Printful order. If that succeeds, the order becomes `fulfilled`. If it fails, the order becomes `paid_unfulfilled` and I get an alert. The failure is caught and recorded, so an outage at Printful does not make Stripe keep retrying the webhook.
 
-## The process is the product
+For now, Printful orders are created as drafts and I confirm them by hand. Drafts are free and can be cancelled, and automatic confirmation will wait until I have hardened this path.
 
-Solo doesn't mean cowboy. Every change: a named branch, a small focused pull request, integration tests, type-checked, linted, auto-deployed to staging on merge and to production on a version tag. Feature flags live in the CMS and gate anything unfinished, so production stayed boring while the shop was built behind them.
+Printful's own webhooks, which are also signature-checked, finish the process. `package_shipped` sends the buyer a tracking email. `order_failed` sends me an alert that needs action, so an order marked `fulfilled` cannot fail to ship without my knowing.
 
-The stack is learnable. Shipping production software alone, safely, on a budget, is the skill.
+## How I work
+
+Every change goes through a named branch, a small pull request, integration tests, a type check and a linter. Merging deploys to staging, and a version tag deploys to production. Feature flags are stored in the CMS and hide anything unfinished, which let me build the shop on the live site without buyers seeing it.
