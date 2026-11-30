@@ -98,3 +98,5 @@ Printful's own webhooks, which are also signature-checked, finish the process. `
 ## How I work
 
 Every change goes through a named branch, a small pull request, integration tests, a type check and a linter. Merging deploys to staging, and a version tag deploys to production. Feature flags are stored in the CMS and hide anything unfinished, which let me build the shop on the live site without buyers seeing it.
+
+Much of this came out of mistakes. I wrote those up on a separate page: [Four mistakes I made with AI coding agents](working-with-ai-agents.md).
